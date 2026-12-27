@@ -440,6 +440,12 @@ async def on_download_action(action: cl.Action) -> None:
         )
         queue_md = format_queue_summary(queue_data, qbit_items)
         now_str = datetime.now().strftime("%I:%M:%S %p")
+        theater_warning = (
+            f"\n- ⚠️ **Theater Release Notice**: This movie is currently `{result.get('releaseStatus')}`. "
+            "Only CAM rips may be available right now, which Radarr's `HD-1080p` profile skips until an HD/WEB-DL release drops."
+            if str(result.get("releaseStatus", "")).lower() in ("incinemas", "announced")
+            else ""
+        )
         if result.get("status") == "retrying_missing_file":
             header_info = (
                 f"🔄 **Missing File Detected — Fresh Search Triggered**: **{result.get('title', title)} "
@@ -447,6 +453,7 @@ async def on_download_action(action: cl.Action) -> None:
                 f"- **Plex Folder Check**: No valid video file found in `C:\\Users\\joewi\\Videos`; Radarr was refreshed & re-searched.\n"
                 f"- **Plex Destination**: `{result.get('rootFolderPath', '/data/Movies')}` (`C:\\Users\\joewi\\Videos`)\n"
                 f"- **Monitored**: `{result.get('monitored', True)}` | **Download Client**: `qBittorrent (Gluetun tun0)`"
+                f"{theater_warning}"
             )
         else:
             header_info = (
@@ -454,6 +461,7 @@ async def on_download_action(action: cl.Action) -> None:
                 f"({result.get('year', '')})** (`tmdbId={tmdb_id}`)\n"
                 f"- **Plex Destination**: `{result.get('rootFolderPath', '/data/Movies')}` (`C:\\Users\\joewi\\Videos`)\n"
                 f"- **Monitored**: `{result.get('monitored', True)}` | **Download Client**: `qBittorrent (Gluetun tun0)`"
+                f"{theater_warning}"
             )
         cl.user_session.set("queue_header_prefix", header_info)
         msg = (

@@ -142,21 +142,42 @@ def trigger_movie_download(tmdb_id: int) -> dict[str, Any]:
     base_url = _get_base_url()
     headers = _get_headers()
 
-    # Fetch full movie details from Radarr's TMDB lookup endpoint
-    lookup_url = f"{base_url}/movie/lookup/tmdb"
-    lookup_resp = requests.get(
-        lookup_url,
-        params={"tmdbId": tmdb_id},
-        headers=headers,
-        timeout=15,
-    )
-    lookup_resp.raise_for_status()
-    lookup_data = lookup_resp.json()
-    movie_data = (
-        lookup_data[0]
-        if isinstance(lookup_data, list) and lookup_data
-        else (lookup_data if isinstance(lookup_data, dict) else {})
-    )
+    # Check Radarr's library directly by tmdbId (lookup/tmdb often omits the local Radarr `id`)
+    existing_movie: dict[str, Any] | None = None
+    try:
+        existing_resp = requests.get(
+            f"{base_url}/movie",
+            params={"tmdbId": int(tmdb_id)},
+            headers=headers,
+            timeout=15,
+        )
+        if existing_resp.ok:
+            existing_list = existing_resp.json()
+            if isinstance(existing_list, list) and existing_list:
+                existing_movie = existing_list[0]
+            elif isinstance(existing_list, dict) and existing_list.get("id"):
+                existing_movie = existing_list
+    except Exception as exc:
+        logger.debug("Existing Radarr movie check skipped: %s", exc)
+
+    if existing_movie and existing_movie.get("id"):
+        movie_data = existing_movie
+    else:
+        # Fetch full movie details from Radarr's TMDB lookup endpoint
+        lookup_url = f"{base_url}/movie/lookup/tmdb"
+        lookup_resp = requests.get(
+            lookup_url,
+            params={"tmdbId": tmdb_id},
+            headers=headers,
+            timeout=15,
+        )
+        lookup_resp.raise_for_status()
+        lookup_data = lookup_resp.json()
+        movie_data = (
+            lookup_data[0]
+            if isinstance(lookup_data, list) and lookup_data
+            else (lookup_data if isinstance(lookup_data, dict) else {})
+        )
 
     root_folder = settings.PLEX_ROOT_FOLDER or DEFAULT_ROOT_FOLDER
 
@@ -185,11 +206,16 @@ def trigger_movie_download(tmdb_id: int) -> dict[str, Any]:
                 "movie": movie_data,
             }
 
-        # Movie is in Radarr's DB, but missing from Plex folder (e.g. interrupted download) -> rescan & search
-        if not movie_data.get("monitored", True):
+        # Movie is in Radarr's DB, but missing from Plex folder -> ensure monitored & searchable
+        needs_update = (
+            not movie_data.get("monitored", True)
+            or movie_data.get("minimumAvailability") != "announced"
+        )
+        if needs_update:
             try:
                 updated_movie = dict(movie_data)
                 updated_movie["monitored"] = True
+                updated_movie["minimumAvailability"] = "announced"
                 requests.put(
                     f"{base_url}/movie/{int(existing_id)}",
                     json=updated_movie,
@@ -197,7 +223,7 @@ def trigger_movie_download(tmdb_id: int) -> dict[str, Any]:
                     timeout=10,
                 )
             except Exception as exc:
-                logger.debug("Monitor update warning: %s", exc)
+                logger.debug("Movie update warning: %s", exc)
 
         for cmd_name in ("RefreshMovie", "MoviesSearch"):
             try:
@@ -210,11 +236,20 @@ def trigger_movie_download(tmdb_id: int) -> dict[str, Any]:
             except Exception as exc:
                 logger.debug("%s command warning: %s", cmd_name, exc)
 
+        release_status = str(movie_data.get("status", "")).lower()
+        theater_note = (
+            " Note: This movie is still in theaters (`inCinemas`), so only CAM rips may exist right now "
+            "(which your HD-1080p profile automatically skips until an HD release drops)."
+            if release_status in ("incinemas", "announced")
+            else ""
+        )
+
         return {
             "success": True,
             "status": "retrying_missing_file",
             "alreadyInLibrary": True,
             "existsInPlexFolder": False,
+            "releaseStatus": release_status,
             "folderExistsWithoutVideo": bool(
                 disk_check.get("folder_exists_without_video", False)
             ),
@@ -222,6 +257,7 @@ def trigger_movie_download(tmdb_id: int) -> dict[str, Any]:
             "message": (
                 f"Movie was listed in Radarr, but no valid video file was found in "
                 f"`{disk_check.get('host_folder')}`. Refreshed Radarr and triggered a fresh download search!"
+                f"{theater_note}"
             ),
             "radarrId": existing_id,
             "tmdbId": int(movie_data.get("tmdbId", tmdb_id)),
@@ -241,6 +277,7 @@ def trigger_movie_download(tmdb_id: int) -> dict[str, Any]:
         "tmdbId": int(movie_data.get("tmdbId", tmdb_id)),
         "year": movie_data.get("year", 0),
         "rootFolderPath": root_folder,
+        "minimumAvailability": "announced",
         "monitored": True,
         "addOptions": {
             "searchForMovie": True,
@@ -257,9 +294,21 @@ def trigger_movie_download(tmdb_id: int) -> dict[str, Any]:
     post_resp.raise_for_status()
     added_movie = post_resp.json()
 
+    release_status = str(
+        added_movie.get("status") or movie_data.get("status") or ""
+    ).lower()
+    theater_note = (
+        " Note: This movie is still in theaters (`inCinemas`), so only CAM rips may exist right now "
+        "(which your HD-1080p profile automatically skips until an HD release drops)."
+        if release_status in ("incinemas", "announced")
+        else ""
+    )
+
     return {
         "success": True,
         "status": "queued",
+        "releaseStatus": release_status,
+        "theaterNote": theater_note.strip(),
         "tmdbId": payload["tmdbId"],
         "title": added_movie.get("title", payload["title"]),
         "year": added_movie.get("year", payload["year"]),

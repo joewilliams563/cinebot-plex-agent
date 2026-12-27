@@ -273,9 +273,9 @@ class CineBotAgent:
         return contents
 
     def _call_model_with_timeout(
-        self, model_name: str, contents: Any, timeout_sec: float = 10.0
+        self, model_name: str, contents: Any, timeout_sec: float = 8.0
     ) -> str:
-        """Invoke generate_content with a hard wall-clock timeout so stalled sockets never hang the UI."""
+        """Invoke generate_content with a non-blocking wall-clock timeout so stalled sockets never hang the UI."""
         if type(self.client).__name__ == "MagicMock":
             response = self.client.models.generate_content(
                 model=model_name,
@@ -284,20 +284,25 @@ class CineBotAgent:
             )
             return response.text or "No response generated."
 
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(
-                self.client.models.generate_content,
-                model=model_name,
-                contents=contents,
-                config=self._build_config(),
-            )
-            try:
-                response = future.result(timeout=timeout_sec)
-                return response.text or "No response generated."
-            except FuturesTimeoutError as exc:
-                raise TimeoutError(
-                    f"Model '{model_name}' timed out after {timeout_sec}s"
-                ) from exc
+        pool = ThreadPoolExecutor(max_workers=1)
+        future = pool.submit(
+            self.client.models.generate_content,
+            model=model_name,
+            contents=contents,
+            config=self._build_config(),
+        )
+        try:
+            response = future.result(timeout=timeout_sec)
+            pool.shutdown(wait=False)
+            return response.text or "No response generated."
+        except FuturesTimeoutError as exc:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise TimeoutError(
+                f"Model '{model_name}' timed out after {timeout_sec}s"
+            ) from exc
+        except Exception:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
 
     def chat(self, message: str) -> str:
         """Send a user message through the Gemini agent loop with conversation memory and model fallback."""

@@ -195,6 +195,9 @@ def verify_movie_in_plex_folder(
                     )
         elif entry.is_dir():
             folder_matches = _name_matches_title(entry.name, title, year)
+            if not folder_matches:
+                continue
+
             dir_video_matches: list[dict[str, Any]] = []
 
             try:
@@ -202,10 +205,6 @@ def verify_movie_in_plex_folder(
                     if not subfile.is_file():
                         continue
                     if subfile.suffix.lower() not in VIDEO_EXTENSIONS:
-                        continue
-                    if not folder_matches and not _name_matches_title(
-                        subfile.stem, title, year
-                    ):
                         continue
                     try:
                         size_bytes = subfile.stat().st_size
@@ -225,7 +224,7 @@ def verify_movie_in_plex_folder(
 
             if dir_video_matches:
                 matched_files.extend(dir_video_matches)
-            elif folder_matches:
+            else:
                 empty_matching_folders.append(entry.name)
 
     year_label = f" ({year})" if year else ""
