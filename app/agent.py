@@ -10,6 +10,7 @@ from google import genai
 from google.genai import types
 
 from app.config import settings
+from tools.plex_verifier import verify_movie_in_plex_folder
 from tools.radarr_client import (
     get_download_queue,
     lookup_movie,
@@ -31,19 +32,21 @@ def _ipv4_preferred_getaddrinfo(*args: Any, **kwargs: Any) -> list[Any]:
 
 socket.getaddrinfo = _ipv4_preferred_getaddrinfo  # type: ignore[assignment]
 
-SYSTEM_INSTRUCTION = """You are CineBot, an autonomous AI media server assistant for Plex, Radarr, and qBittorrent.
+SYSTEM_INSTRUCTION = r"""You are CineBot, an autonomous AI media server assistant for Plex, Radarr, and qBittorrent.
 
 Follow these core operational rules:
 1. When a user asks to search for, find, or get information about a movie (or simply types a movie title), call `lookup_movie(query)` and present the matching titles, release years, TMDB IDs, and brief descriptions clearly.
 2. Pay close attention to the conversation history. When you ask the user if they want to download a movie (e.g., showing its TMDB ID) and the user replies affirmatively (such as "yes", "sure", "do it", "download it", "the first one", or "yep"), immediately call `trigger_movie_download(tmdb_id)` using the TMDB ID from the previous turn in the conversation!
 3. Before downloading any movie, `trigger_movie_download(tmdb_id)` enforces the mandatory `verify_windscribe_binding()` kill-switch check on the `gluetun` container's `tun0` interface.
 4. Never bypass the VPN check. If `verify_windscribe_binding()` or `trigger_movie_download(tmdb_id)` reports an unsecured VPN state, immediately warn the user that the download was aborted for safety.
-5. All movie downloads are stored in the containerized `/data/Movies` root volume mapping for instant hardlinking into Plex.
+5. All movie downloads are stored in the containerized `/data/Movies` root volume mapping (`C:\Users\joewi\Videos`) for instant hardlinking into Plex.
 6. When asked about active downloads, progress, or ETAs, call `get_download_queue()`.
+7. When a user asks whether a movie actually exists in their Plex folder, was downloaded, or is on disk, call `verify_movie_in_plex_folder(title, year)` to inspect `/data/Movies` (`C:\Users\joewi\Videos`) directly instead of trusting Radarr's database alone. Report the exact matched filename(s) and size(s), or clearly state that no video file was found on disk (even if Radarr lists the movie).
 """
 
 CINEBOT_TOOLS = [
     verify_windscribe_binding,
+    verify_movie_in_plex_folder,
     lookup_movie,
     trigger_movie_download,
     get_download_queue,
@@ -104,12 +107,59 @@ def _deterministic_fallback(
     lower = text.lower().rstrip(".!?")
     history = history or []
 
+    # Check if user is asking to verify whether a movie exists in the Plex folder on disk
+    if any(
+        k in lower
+        for k in (
+            "verify",
+            "plex folder",
+            "in plex",
+            "on disk",
+            "exist",
+            "exists",
+            "already downloaded",
+            "actually downloaded",
+        )
+    ):
+        verify_title = re.sub(
+            r"^(please\s+)?(can\s+you\s+)?(verify|check|see)\s+(if\s+|whether\s+)?",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+        verify_title = re.sub(
+            r"^(is|does)\s+",
+            "",
+            verify_title,
+            flags=re.IGNORECASE,
+        )
+        verify_title = re.sub(
+            r"\s+(exist[s]?\s+)?(in\s+(my\s+)?plex(\s+folder|\s+library)?|on\s+disk|already\s+downloaded|downloaded).*$",
+            "",
+            verify_title,
+            flags=re.IGNORECASE,
+        ).strip(" ?.!\"'")
+        if verify_title:
+            year_match = re.search(r"\b(19\d{2}|20\d{2})\b", verify_title)
+            yr = int(year_match.group(1)) if year_match else None
+            res = verify_movie_in_plex_folder(verify_title, yr)
+            return str(res.get("message", "Could not verify Plex folder."))
+
     # Check if user is confirming a previous download prompt ("yes", "sure", etc.)
     if lower in AFFIRMATIVE_REPLIES:
         prev_tmdb = _extract_last_tmdb_id(history)
         if prev_tmdb:
             res = trigger_movie_download(prev_tmdb)
             if res.get("success"):
+                if res.get("status") == "already_in_plex_folder":
+                    return str(res.get("message"))
+                if res.get("status") == "retrying_missing_file":
+                    return (
+                        f"🔄 **Fresh Download Triggered**: **{res.get('title')} ({res.get('year')})** "
+                        f"(`tmdbId={prev_tmdb}`)\n"
+                        f"- {res.get('message')}\n"
+                        f"- **Indexer Search**: Active via Prowlarr & downloading through qBittorrent (`tun0`)."
+                    )
                 return (
                     f"✅ **Download Triggered**: **{res.get('title')} ({res.get('year')})** "
                     f"(`tmdbId={prev_tmdb}`)\n"
@@ -158,7 +208,14 @@ def _deterministic_fallback(
         return f"No movies found matching **{clean_query}**."
     lines = [f"🎬 **Top matches for '{clean_query}'**:"]
     for m in movies[:5]:
-        lib_tag = " *(Already in Radarr)*" if m.get("inLibrary") else ""
+        if m.get("existsInPlexFolder"):
+            files = m.get("plexFiles") or []
+            size_hint = f" — {files[0]['size_str']}" if files else ""
+            lib_tag = f" *(✅ In Plex Folder{size_hint})*"
+        elif m.get("inLibrary"):
+            lib_tag = " *(⚠️ In Radarr — Missing from Plex Folder)*"
+        else:
+            lib_tag = ""
         lines.append(
             f"- **{m.get('title')} ({m.get('year', 'N/A')})** — TMDB ID: `{m.get('tmdbId')}`{lib_tag}"
         )

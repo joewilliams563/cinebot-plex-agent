@@ -6,6 +6,7 @@ from typing import Any
 import requests
 
 from app.config import settings
+from tools.plex_verifier import verify_movie_in_plex_folder
 from tools.vpn_guard import VPNStatus, verify_windscribe_binding
 
 logger = logging.getLogger(__name__)
@@ -63,20 +64,40 @@ def lookup_movie(query: str) -> list[dict[str, Any]]:
     raw_results = response.json() or []
 
     results: list[dict[str, Any]] = []
-    for item in raw_results:
+    for idx, item in enumerate(raw_results):
         if not isinstance(item, dict):
             continue
+        title = item.get("title", "Unknown Title")
+        year = item.get("year")
+        in_library = bool(item.get("id"))
+        has_file = bool(item.get("hasFile", False))
+
+        # Verify actual video presence in the Plex folder for top matches and any Radarr-tracked movie
+        if idx < 5 or in_library:
+            disk_check = verify_movie_in_plex_folder(title, year)
+            exists_on_disk = bool(disk_check.get("exists_on_disk", False))
+            plex_files = disk_check.get("matches", [])
+            folder_empty = bool(disk_check.get("folder_exists_without_video", False))
+        else:
+            exists_on_disk = False
+            plex_files = []
+            folder_empty = False
+
         results.append(
             {
-                "title": item.get("title", "Unknown Title"),
-                "year": item.get("year"),
+                "title": title,
+                "year": year,
                 "tmdbId": item.get("tmdbId"),
                 "titleSlug": item.get("titleSlug", ""),
                 "overview": item.get("overview", ""),
                 "remotePoster": _extract_poster(item),
                 "images": item.get("images", []),
                 "monitored": item.get("monitored", False),
-                "inLibrary": bool(item.get("id")),
+                "inLibrary": in_library,
+                "hasFile": has_file,
+                "existsInPlexFolder": exists_on_disk,
+                "folderExistsWithoutVideo": folder_empty,
+                "plexFiles": plex_files,
             }
         )
     return results
@@ -139,26 +160,73 @@ def trigger_movie_download(tmdb_id: int) -> dict[str, Any]:
 
     root_folder = settings.PLEX_ROOT_FOLDER or DEFAULT_ROOT_FOLDER
 
-    # If the movie already has a Radarr library ID in lookup_data, trigger an active search for it
+    # If the movie already has a Radarr library ID, verify whether a real video file exists on disk
     existing_id = movie_data.get("id")
     if existing_id:
-        try:
-            requests.post(
-                f"{base_url}/command",
-                json={"name": "MoviesSearch", "movieIds": [int(existing_id)]},
-                headers=headers,
-                timeout=10,
-            )
-        except Exception as exc:
-            logger.debug("MoviesSearch command warning: %s", exc)
+        title = movie_data.get("title", f"TMDB-{tmdb_id}")
+        year = movie_data.get("year", 0)
+        disk_check = verify_movie_in_plex_folder(title, year or None)
+
+        if disk_check.get("exists_on_disk"):
+            return {
+                "success": True,
+                "status": "already_in_plex_folder",
+                "alreadyInLibrary": True,
+                "existsInPlexFolder": True,
+                "plexFiles": disk_check.get("matches", []),
+                "message": disk_check.get("message", "Movie already exists in Plex folder."),
+                "radarrId": existing_id,
+                "tmdbId": int(movie_data.get("tmdbId", tmdb_id)),
+                "title": title,
+                "year": year,
+                "rootFolderPath": movie_data.get("rootFolderPath") or root_folder,
+                "monitored": bool(movie_data.get("monitored", True)),
+                "remotePoster": _extract_poster(movie_data),
+                "movie": movie_data,
+            }
+
+        # Movie is in Radarr's DB, but missing from Plex folder (e.g. interrupted download) -> rescan & search
+        if not movie_data.get("monitored", True):
+            try:
+                updated_movie = dict(movie_data)
+                updated_movie["monitored"] = True
+                requests.put(
+                    f"{base_url}/movie/{int(existing_id)}",
+                    json=updated_movie,
+                    headers=headers,
+                    timeout=10,
+                )
+            except Exception as exc:
+                logger.debug("Monitor update warning: %s", exc)
+
+        for cmd_name in ("RefreshMovie", "MoviesSearch"):
+            try:
+                requests.post(
+                    f"{base_url}/command",
+                    json={"name": cmd_name, "movieIds": [int(existing_id)]},
+                    headers=headers,
+                    timeout=10,
+                )
+            except Exception as exc:
+                logger.debug("%s command warning: %s", cmd_name, exc)
+
         return {
             "success": True,
-            "status": "searching_indexers",
+            "status": "retrying_missing_file",
             "alreadyInLibrary": True,
+            "existsInPlexFolder": False,
+            "folderExistsWithoutVideo": bool(
+                disk_check.get("folder_exists_without_video", False)
+            ),
+            "plexFiles": [],
+            "message": (
+                f"Movie was listed in Radarr, but no valid video file was found in "
+                f"`{disk_check.get('host_folder')}`. Refreshed Radarr and triggered a fresh download search!"
+            ),
             "radarrId": existing_id,
             "tmdbId": int(movie_data.get("tmdbId", tmdb_id)),
-            "title": movie_data.get("title", f"TMDB-{tmdb_id}"),
-            "year": movie_data.get("year", 0),
+            "title": title,
+            "year": year,
             "rootFolderPath": movie_data.get("rootFolderPath") or root_folder,
             "monitored": True,
             "remotePoster": _extract_poster(movie_data),

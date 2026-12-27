@@ -1,11 +1,13 @@
 """Unit tests for CineBot mocking qBittorrent VPN states, Radarr API responses, and FastAPI endpoints."""
 
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
 
 from app.config import Settings, settings
 from app.main import WEBHOOK_NOTIFICATIONS, app
+from tools.plex_verifier import MIN_VIDEO_SIZE_BYTES, verify_movie_in_plex_folder
 from tools.radarr_client import (
     DEFAULT_ROOT_FOLDER,
     get_download_queue,
@@ -261,3 +263,93 @@ def test_fastapi_chat_and_radarr_webhook_endpoints(
     assert grab_resp.status_code == 200
     assert grab_resp.json()["eventType"] == "Grab"
     assert len(WEBHOOK_NOTIFICATIONS) == 1
+
+
+def test_verify_movie_in_plex_folder_finds_valid_video(tmp_path: Path) -> None:
+    """Verify disk check finds a matching movie video file >= 50 MB and detects empty folders."""
+    movie_dir = tmp_path / "Tomb Raider (2018) [1080p]"
+    movie_dir.mkdir()
+    video_file = movie_dir / "Tomb Raider (2018) [1080p].mp4"
+    with video_file.open("wb") as f:
+        f.seek(MIN_VIDEO_SIZE_BYTES + 1024)
+        f.write(b"\0")
+
+    empty_dir = tmp_path / "Sinners (2025)"
+    empty_dir.mkdir()
+    (empty_dir / "sample.srt").write_text("subtitle only", encoding="utf-8")
+
+    found = verify_movie_in_plex_folder("Tomb Raider", 2018, root_folder=str(tmp_path))
+    assert found["exists_on_disk"] is True
+    assert len(found["matches"]) == 1
+    assert "Tomb Raider" in found["matches"][0]["relative_path"]
+
+    missing_video = verify_movie_in_plex_folder("Sinners", 2025, root_folder=str(tmp_path))
+    assert missing_video["exists_on_disk"] is False
+    assert missing_video["folder_exists_without_video"] is True
+    assert missing_video["empty_matching_folders"] == ["Sinners (2025)"]
+
+    absent = verify_movie_in_plex_folder("Nonexistent Film", 2024, root_folder=str(tmp_path))
+    assert absent["exists_on_disk"] is False
+    assert absent["folder_exists_without_video"] is False
+
+
+@patch("tools.radarr_client.verify_movie_in_plex_folder")
+@patch("tools.radarr_client.requests.post")
+@patch("tools.radarr_client.requests.get")
+@patch("tools.radarr_client.verify_windscribe_binding")
+def test_trigger_movie_download_retries_when_in_radarr_but_missing_from_plex(
+    mock_vpn: MagicMock,
+    mock_get: MagicMock,
+    mock_post: MagicMock,
+    mock_verify: MagicMock,
+) -> None:
+    """Verify Radarr-tracked movie missing from disk triggers RefreshMovie + MoviesSearch."""
+    mock_vpn.return_value = VPNStatus(
+        is_bound=True,
+        bound=True,
+        status="secure",
+        interface="tun0",
+        ip="10.64.0.2",
+        message="VPN Verified",
+    )
+    mock_lookup_resp = MagicMock()
+    mock_lookup_resp.json.return_value = {
+        "id": 99,
+        "title": "Sinners",
+        "year": 2025,
+        "tmdbId": 1233413,
+        "monitored": True,
+        "rootFolderPath": "/data/Movies",
+    }
+    mock_get.return_value = mock_lookup_resp
+    mock_verify.return_value = {
+        "exists_on_disk": False,
+        "folder_exists_without_video": True,
+        "host_folder": r"C:\Users\joewi\Videos",
+        "matches": [],
+    }
+
+    result = trigger_movie_download(1233413)
+
+    assert result["success"] is True
+    assert result["status"] == "retrying_missing_file"
+    assert result["existsInPlexFolder"] is False
+    posted_commands = [call.kwargs["json"]["name"] for call in mock_post.call_args_list]
+    assert posted_commands == ["RefreshMovie", "MoviesSearch"]
+
+
+@patch("app.main.verify_movie_in_plex_folder")
+def test_fastapi_plex_verify_endpoint(mock_verify: MagicMock) -> None:
+    """Verify GET /plex/verify delegates to verify_movie_in_plex_folder."""
+    client = TestClient(app)
+    mock_verify.return_value = {
+        "title": "Tomb Raider",
+        "year": 2018,
+        "exists_on_disk": True,
+        "matches": [{"relative_path": "Tomb Raider (2018) [1080p]/Tomb Raider (2018) [1080p].mp4"}],
+    }
+
+    resp = client.get("/plex/verify", params={"title": "Tomb Raider", "year": 2018})
+    assert resp.status_code == 200
+    assert resp.json()["exists_on_disk"] is True
+    mock_verify.assert_called_once_with(title="Tomb Raider", year=2018)

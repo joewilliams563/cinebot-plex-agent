@@ -91,6 +91,7 @@ services:
       - ./tools:/workspace/tools
       - ./ui:/workspace/ui
       - ./tests:/workspace/tests
+      - C:/Users/joewi/Videos:/data/Movies:ro # Read-only mount to verify Plex movie files on disk
     depends_on:
       - radarr
       - gluetun

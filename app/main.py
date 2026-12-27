@@ -10,6 +10,7 @@ import requests
 
 from app.agent import run_agent
 from app.config import settings
+from tools.plex_verifier import verify_movie_in_plex_folder
 from tools.vpn_guard import verify_windscribe_binding
 
 logger = logging.getLogger(__name__)
@@ -88,6 +89,12 @@ def health_check() -> dict[str, Any]:
         "root_folder": settings.PLEX_ROOT_FOLDER or "/data/Movies",
         "ntfy_topic": settings.NTFY_TOPIC,
     }
+
+
+@app.get("/plex/verify")
+def verify_plex_endpoint(title: str, year: int | None = None) -> dict[str, Any]:
+    """Verify directly on disk whether a movie video file exists in the Plex Movies folder."""
+    return verify_movie_in_plex_folder(title=title, year=year)
 
 
 @app.post("/chat", response_model=ChatResponse)

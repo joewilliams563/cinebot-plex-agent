@@ -20,6 +20,7 @@ import requests
 from app.agent import CineBotAgent
 from app.config import settings
 from app.main import send_push_notification
+from tools.plex_verifier import verify_movie_in_plex_folder
 from tools.radarr_client import (
     get_download_queue,
     lookup_movie,
@@ -323,6 +324,7 @@ async def on_chat_start() -> None:
         f"{badge} | 📁 **Plex Root**: `{root_folder}` (`C:\\Users\\joewi\\Videos`)\n"
         f"🔔 **Mobile Push Topic**: [`{ntfy_url}`]({ntfy_url})\n\n"
         "Ask me to search for a movie, download a title by name or TMDB ID, "
+        "verify whether a movie exists in your Plex folder (e.g. *\"Verify Sinners in Plex\"*), "
         "or check your active Radarr/qBittorrent download queue."
     )
     actions = [
@@ -385,6 +387,28 @@ async def on_check_queue_action(action: cl.Action) -> None:
     await flush_webhook_notifications()
 
 
+@cl.action_callback("verify_plex_movie")
+async def on_verify_plex_action(action: cl.Action) -> None:
+    """Directly verify whether a movie file exists in the Plex folder on disk."""
+    _ensure_watcher_running()
+    title = str(action.payload.get("title", "")).strip()
+    year_val = action.payload.get("year")
+    year = int(year_val) if isinstance(year_val, int) or (isinstance(year_val, str) and year_val.isdigit()) else None
+    tmdb_id = action.payload.get("tmdbId")
+
+    result = await asyncio.to_thread(verify_movie_in_plex_folder, title, year)
+    actions: list[cl.Action] = []
+    if not result.get("exists_on_disk") and tmdb_id:
+        actions.append(
+            cl.Action(
+                name="download_movie",
+                payload={"tmdbId": int(tmdb_id), "title": title},
+                label=f"⬇️ Download {title} ({year or 'N/A'})",
+            )
+        )
+    await cl.Message(content=result.get("message", "Verification complete."), actions=actions).send()
+
+
 @cl.action_callback("download_movie")
 async def on_download_action(action: cl.Action) -> None:
     """Handle one-click movie download button from search results with mandatory VPN check."""
@@ -393,13 +417,20 @@ async def on_download_action(action: cl.Action) -> None:
     title = action.payload.get("title", f"TMDB #{tmdb_id}")
 
     status_msg = cl.Message(
-        content=f"⏳ **Verifying Gluetun VPN (`tun0`) & adding *{title}* (`tmdbId={tmdb_id}`) to Radarr...**"
+        content=f"⏳ **Verifying Gluetun VPN (`tun0`), checking Plex folder & adding *{title}* (`tmdbId={tmdb_id}`) to Radarr...**"
     )
     await status_msg.send()
 
     result = await asyncio.to_thread(trigger_movie_download, tmdb_id)
     vpn_status = await asyncio.to_thread(verify_windscribe_binding)
     badge = format_vpn_badge(vpn_status)
+
+    if result.get("success") and result.get("status") == "already_in_plex_folder":
+        status_msg.content = f"{badge}\n\n{result.get('message')}"
+        status_msg.actions = []
+        await status_msg.update()
+        await flush_webhook_notifications()
+        return
 
     if result.get("success"):
         await asyncio.sleep(2.5)
@@ -409,12 +440,21 @@ async def on_download_action(action: cl.Action) -> None:
         )
         queue_md = format_queue_summary(queue_data, qbit_items)
         now_str = datetime.now().strftime("%I:%M:%S %p")
-        header_info = (
-            f"✅ **Movie Added & Search Triggered**: **{result.get('title', title)} "
-            f"({result.get('year', '')})** (`tmdbId={tmdb_id}`)\n"
-            f"- **Plex Destination**: `{result.get('rootFolderPath', '/data/Movies')}` (`C:\\Users\\joewi\\Videos`)\n"
-            f"- **Monitored**: `{result.get('monitored', True)}` | **Download Client**: `qBittorrent (Gluetun tun0)`"
-        )
+        if result.get("status") == "retrying_missing_file":
+            header_info = (
+                f"🔄 **Missing File Detected — Fresh Search Triggered**: **{result.get('title', title)} "
+                f"({result.get('year', '')})** (`tmdbId={tmdb_id}`)\n"
+                f"- **Plex Folder Check**: No valid video file found in `C:\\Users\\joewi\\Videos`; Radarr was refreshed & re-searched.\n"
+                f"- **Plex Destination**: `{result.get('rootFolderPath', '/data/Movies')}` (`C:\\Users\\joewi\\Videos`)\n"
+                f"- **Monitored**: `{result.get('monitored', True)}` | **Download Client**: `qBittorrent (Gluetun tun0)`"
+            )
+        else:
+            header_info = (
+                f"✅ **Movie Added & Search Triggered**: **{result.get('title', title)} "
+                f"({result.get('year', '')})** (`tmdbId={tmdb_id}`)\n"
+                f"- **Plex Destination**: `{result.get('rootFolderPath', '/data/Movies')}` (`C:\\Users\\joewi\\Videos`)\n"
+                f"- **Monitored**: `{result.get('monitored', True)}` | **Download Client**: `qBittorrent (Gluetun tun0)`"
+            )
         cl.user_session.set("queue_header_prefix", header_info)
         msg = (
             f"{badge} | 🕒 *Last refreshed: `{now_str}`*\n\n"
@@ -449,7 +489,22 @@ def _extract_search_query(user_text: str) -> str | None:
     lower = user_text.lower().strip().rstrip(".!?")
     if not lower or lower in CONVERSATIONAL_REPLIES:
         return None
-    if any(k in lower for k in ("queue", "status", "vpn", "progress", "eta", "help")):
+    if any(
+        k in lower
+        for k in (
+            "queue",
+            "status",
+            "vpn",
+            "progress",
+            "eta",
+            "help",
+            "verify",
+            "plex folder",
+            "in plex",
+            "on disk",
+            "exist",
+        )
+    ):
         return None
     cleaned = re.sub(
         r"^(please\s+)?(can\s+you\s+)?(search\s+for|search|find|lookup|look\s+up|get\s+me|download|add|watch)\s+",
@@ -493,7 +548,14 @@ async def on_message(message: cl.Message) -> None:
                 title = movie.get("title", "Unknown")
                 year = movie.get("year", "N/A")
                 tmdb_id = movie.get("tmdbId")
-                in_lib = " *(Already in Radarr)*" if movie.get("inLibrary") else ""
+                if movie.get("existsInPlexFolder"):
+                    files = movie.get("plexFiles") or []
+                    size_hint = f" — {files[0]['size_str']}" if files else ""
+                    in_lib = f" *(✅ In Plex Folder{size_hint})*"
+                elif movie.get("inLibrary"):
+                    in_lib = " *(⚠️ In Radarr — Missing from Plex Folder)*"
+                else:
+                    in_lib = ""
                 poster_url = movie.get("remotePoster")
                 quick_preview_lines.append(
                     f"- **{title} ({year})** — TMDB ID: `{tmdb_id}`{in_lib}"
@@ -507,13 +569,25 @@ async def on_message(message: cl.Message) -> None:
                         )
                     )
                 if tmdb_id:
+                    dl_label = (
+                        f"🔄 Re-download {title} ({year})"
+                        if movie.get("inLibrary") and not movie.get("existsInPlexFolder")
+                        else f"⬇️ Download {title} ({year})"
+                    )
                     actions.append(
                         cl.Action(
                             name="download_movie",
                             payload={"tmdbId": int(tmdb_id), "title": title},
-                            label=f"⬇️ Download {title} ({year})",
+                            label=dl_label,
                         )
                     )
+                actions.append(
+                    cl.Action(
+                        name="verify_plex_movie",
+                        payload={"title": title, "year": year, "tmdbId": tmdb_id},
+                        label=f"📁 Verify {title} in Plex",
+                    )
+                )
 
             if quick_preview_lines:
                 preview_md = "\n".join(quick_preview_lines)
